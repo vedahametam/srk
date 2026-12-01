@@ -255,15 +255,72 @@ export async function askWordPressRedirect(pathAndQuery: string): Promise<string
     });
     const location = res.headers.get("location");
     if (res.status < 300 || res.status >= 400 || !location) return null;
-    const target = new URL(location, WP_URL);
-    const trusted = [WP_URL, ...LINK_ORIGINS].filter(Boolean);
-    if (!trusted.includes(target.origin)) return null;
-    // Never forward to the WordPress admin or login screens.
-    if (/^\/wp-(admin|login)/.test(target.pathname)) return null;
-    return `${target.pathname}${target.search}`;
+    return sitePath(location);
   } catch {
     return null;
   }
+}
+
+/** Path on this site for a link WordPress gave, or null if it points anywhere else. */
+function sitePath(link: string): string | null {
+  const target = new URL(link, WP_URL);
+  const trusted = [WP_URL, ...LINK_ORIGINS].filter(Boolean);
+  if (!trusted.includes(target.origin)) return null;
+  // Never forward to the WordPress admin or login screens.
+  if (/^\/wp-(admin|login)/.test(target.pathname)) return null;
+  return `${target.pathname}${target.search}`;
+}
+
+/** The link of one REST API object, or null if it doesn't exist. */
+async function linkOf(path: string, query: Query = {}): Promise<{ link: string; post?: number } | null> {
+  try {
+    const { data } = await wpFetch<{ link: string; post?: number } | { link: string }[]>(path, { ...query, _fields: "link,post" });
+    const item = Array.isArray(data) ? data[0] : data;
+    return item?.link ? item : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Old query-string URLs ("/?p=1891", "/?page_id=8", "/?cat=10", "/?m=201802"
+ * …), looked up through the REST API rather than relying on WordPress to
+ * redirect them, which it doesn't do on a host other than its Site Address.
+ * Returns the permalink path on this site, or null.
+ */
+export async function resolveLegacyQuery(params: URLSearchParams): Promise<string | null> {
+  if (isMockMode) return null;
+  const id = (key: string) => {
+    const v = params.get(key);
+    return v && /^\d+$/.test(v) ? v : null;
+  };
+  let found: { link: string; post?: number } | null = null;
+
+  if (id("p")) {
+    // ?p= works for any content type in WordPress.
+    found = (await linkOf(`posts/${id("p")}`)) ?? (await linkOf(`pages/${id("p")}`));
+  } else if (id("page_id")) {
+    found = await linkOf(`pages/${id("page_id")}`);
+  } else if (id("attachment_id")) {
+    // Attachment pages redirect to the post they belong to.
+    const media = await linkOf(`media/${id("attachment_id")}`);
+    found = media?.post ? ((await linkOf(`posts/${media.post}`)) ?? (await linkOf(`pages/${media.post}`))) : null;
+  } else if (id("cat")) {
+    found = await linkOf(`categories/${id("cat")}`);
+  } else if (params.get("tag")) {
+    found = await linkOf("tags", { slug: params.get("tag")! });
+  } else if (id("author")) {
+    found = await linkOf(`users/${id("author")}`);
+  } else if (params.get("m")) {
+    const m = params.get("m")!.match(/^(\d{4})(\d{2})?(\d{2})?$/);
+    if (m) return `/${m.slice(1).filter(Boolean).join("/")}/`;
+  } else if (params.has("feed")) {
+    return "/feed/";
+  }
+
+  const path = found ? sitePath(found.link) : null;
+  // A feed of a single item, e.g. "/?p=12&feed=rss2", is that item's comment feed.
+  return path && params.has("feed") ? `${path.replace(/\/?$/, "/")}feed/` : path;
 }
 
 /**
